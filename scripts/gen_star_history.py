@@ -6,16 +6,24 @@ return 500s and rate-limit errors, which silently blanks the README chart. This
 renders the same chart from GitHub's own API and commits the result, so the
 README has no external runtime dependency.
 
+Why the history endpoint: the old stargazers list endpoint
+(GET /repos/{owner}/{repo}/stargazers) was restricted in July 2026 to a repo's
+own admins and collaborators, so a fork can no longer read another repo's
+stargazer list (it answers 404). The stargazers/history endpoint
+(GET /repos/{owner}/{repo}/stargazers/history, added Sep 2026) returns weekly
+star counts with a per-day breakdown for any public repo, no token needed, and
+the full history is preserved. No PAT, no secret, no `gh` login required.
+
 Usage:
-    gh auth login                      # once
     python3 scripts/gen_star_history.py [owner/repo]
 
 Writes assets/star-history-light.svg and assets/star-history-dark.svg.
 """
 import json
-import subprocess
 import sys
-from datetime import datetime, timezone
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = sys.argv[1] if len(sys.argv) > 1 else "elementalsouls/Claude-BugHunter"
@@ -34,40 +42,55 @@ W, H = 840, 400
 PAD_L, PAD_R, PAD_T, PAD_B = 62, 30, 30, 44
 
 
-def fetch_stars(repo):
-    """Page GitHub's stargazers API for starred_at timestamps."""
-    stamps, page = [], 1
+def fetch_daily_counts(repo):
+    """Per-day star counts from GitHub's stargazers/history endpoint.
+
+    Returns {date_str: stars_that_day}. The endpoint pages 30 weeks at a
+    time, most recent week first; each week has a `week` unix timestamp
+    (Sunday) and a 7-entry `days` array (Sun..Sat). No token needed.
+    """
+    base = f"https://api.github.com/repos/{repo}/stargazers/history?per_page=30"
+    weeks, page = [], 1
     while True:
-        out = subprocess.run(
-            ["gh", "api", f"repos/{repo}/stargazers?per_page=100&page={page}",
-             "-H", "Accept: application/vnd.github.star+json", "--jq", ".[].starred_at"],
-            capture_output=True, text=True,
+        req = urllib.request.Request(
+            f"{base}&page={page}",
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "star-history-chart"},
         )
-        # Distinguish a real end-of-data (rc 0, empty array) from a transient
-        # failure (rate-limit / 5xx → rc != 0). Without this, a failed page
+        try:
+            with urllib.request.urlopen(req) as r:
+                data = json.load(r)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"stargazers history fetch failed at page {page}: HTTP {e.code}")
+        except urllib.error.URLError as e:
+            sys.exit(f"stargazers history fetch failed at page {page}: {e.reason}")
+        # Distinguish a real end-of-data (empty page) from a transient
+        # failure (non-200 aborts above). Without this, a failed page
         # looks like "no more stars" and we'd render+commit a truncated chart
         # with a lower count. Abort instead, leaving the committed SVGs intact.
-        if out.returncode != 0:
-            sys.exit(f"stargazers fetch failed at page {page}: {out.stderr.strip()}")
-        got = [l for l in out.stdout.split("\n") if l.strip()]
-        if not got:
+        if not data:
             break
-        stamps.extend(got)
+        weeks.extend(data)
+        if len(data) < 30:
+            break
         page += 1
-        if page > 400:  # GitHub pagination ceiling
-            break
-    return sorted(stamps)
+        if page > 100:  # sanity ceiling; a repo would need ~60 years of weeks
+            sys.exit("stargazers history pagination exceeded 100 pages")
+    daily = {}
+    for w in sorted(weeks, key=lambda x: x["week"]):
+        start = datetime.fromtimestamp(w["week"], tz=timezone.utc)
+        for i, n in enumerate(w["days"]):
+            if n:
+                d = (start + timedelta(days=i)).strftime("%Y-%m-%d")
+                daily[d] = daily.get(d, 0) + n
+    return daily
 
 
-def build_series(stamps):
+def build_series(daily):
     """Cumulative count per day."""
-    days = {}
-    for s in stamps:
-        d = s[:10]
-        days[d] = days.get(d, 0) + 1
     series, total = [], 0
-    for d in sorted(days):
-        total += days[d]
+    for d in sorted(daily):
+        total += daily[d]
         series.append((datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc), total))
     return series
 
@@ -166,12 +189,13 @@ def render(series, theme_name):
 
 
 def main():
-    print(f"fetching stargazers for {REPO} …")
-    stamps = fetch_stars(REPO)
-    if not stamps:
-        sys.exit("no stargazer data returned — is `gh` authenticated?")
-    series = build_series(stamps)
-    print(f"  {len(stamps):,} stars, {series[0][0]:%Y-%m-%d} → {series[-1][0]:%Y-%m-%d}")
+    print(f"fetching star history for {REPO} …")
+    daily = fetch_daily_counts(REPO)
+    if not daily:
+        sys.exit("no star history data returned")
+    series = build_series(daily)
+    total = series[-1][1]
+    print(f"  {total:,} stars, {series[0][0]:%Y-%m-%d} → {series[-1][0]:%Y-%m-%d}")
     OUT.mkdir(exist_ok=True)
     for name in THEMES:
         p = OUT / f"star-history-{name}.svg"
