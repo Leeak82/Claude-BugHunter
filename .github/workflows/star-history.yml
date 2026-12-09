@@ -8,6 +8,11 @@ name: star-history
 # runtime dependency — the README shows a committed asset that always loads.
 #
 # No external dependencies — stdlib Python plus the preinstalled gh CLI.
+#
+# No token needed: the script reads the stargazers/history endpoint, which
+# serves weekly star counts for any public repo without auth. The old
+# stargazers list endpoint is restricted to a repo's admins/collaborators
+# since July 2026, so it cannot read another repo's stargazer list (404).
 
 on:
   schedule:
@@ -21,15 +26,13 @@ concurrency:
   group: star-history
   cancel-in-progress: false
 
-jobs:
+jobs: 
   refresh:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Regenerate chart
-        env:
-          GH_TOKEN: ${{ secrets.STAR_HISTORY_TOKEN }}
         run: python3 scripts/gen_star_history.py
 
       - name: Commit if changed
